@@ -1461,6 +1461,11 @@ const answeredDupCaches = new WeakMap<Db, AnsweredDupCache>();
 const isSourcingTask = (t: { synthetic: number; subject: string | null }): boolean =>
   t.synthetic === 1 && (!!t.subject?.endsWith("#sourcing") || !!t.subject?.endsWith("#misalignment"));
 
+// Digest refreshes have the same title in every round. Replenishment compares the
+// exact membership and input root, including assignments that are still in review.
+const isDigestTask = (t: Pick<TaskRow, "kind" | "synthetic" | "subject">): boolean =>
+  t.synthetic === 1 && t.kind === "graph-curation" && !!t.subject?.startsWith("DIG-") && t.subject.endsWith("#digest");
+
 function answeredPolicyKey(ctx: Ctx, strictKinds: readonly string[]): string {
   const pol = followUpPolicy(ctx.policy);
   return `${strictKinds.join(",")}|${pol.min_tokens}|${pol.similarity}`;
@@ -1490,6 +1495,7 @@ export function taskDuplicateTexts(
   ctx: Ctx,
   t: Pick<TaskRow, "title" | "synthetic" | "subject" | "kind">,
 ): string[] {
+  if (isDigestTask(t)) return [];
   if (t.synthetic === 1 && t.kind === "lead-research" && typeof t.subject === "string") {
     if (LEAD_AUTO_ID.test(t.subject)) {
       return ctx.repo ? (followUpTextsBySubject(ctx.repo).get(t.subject) ?? []) : [];
@@ -2119,7 +2125,8 @@ function settleAnsweredTasks(ctx: Ctx, requestId: string, actor: string): void {
   const now = iso(ctx.now());
   for (const t of tasks) {
     if (!strictSet.has(t.kind)) continue;
-    if (isSourcingTask(t)) continue;
+    // Old duplicate retirements must stay closed when a later digest round already exists.
+    if (isSourcingTask(t) || isDigestTask(t)) continue;
     const kindIdx = dupByKind.get(t.kind);
     const texts = taskDuplicateTexts(ctx, t);
     if (t.base_state === "done") {
@@ -2401,10 +2408,14 @@ function backlogFilter(ctx: Ctx, includeBacklog: boolean) {
 }
 
 /** Detail uses the same projection with an indexed predicate on each of the four reads. */
-export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, id?: string, mode: "strict" | "public" = "strict", includeBacklog = true) {
+export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, id?: string, mode: "strict" | "public" = "strict", includeBacklog = true, researchBlockers?: readonly string[]) {
   const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql`SELECT ${sql.literal(catalogColumns)} FROM tasks
-    ${id === undefined ? sql.literal(backlogFilter(ctx, includeBacklog)) : sql`WHERE id = ${id}`} ORDER BY id`;
+  // Bound scheduled reads to the active question window and tasks with repeated blockers.
+  const filter = researchBlockers !== undefined
+    ? sql`WHERE base_state = 'open' AND (${taskWindow(ctx).enabled ? 1 : 0} = 0 OR backlog = 0)
+        AND (kind = 'lead-research' OR id IN (SELECT value FROM json_each(${JSON.stringify(researchBlockers)})))`
+    : id === undefined ? sql.literal(backlogFilter(ctx, includeBacklog)) : sql`WHERE id = ${id}`;
+  const rows = yield* sql`SELECT ${sql.literal(catalogColumns)} FROM tasks ${filter} ORDER BY id`;
   const tasks = yield* (mode === "public" ? decodePublicCatalog : decodeCatalog)(rows);
   if (!tasks.length) return [];
   const occupancy = yield* readOccupancy(iso(ctx.now()), id);
